@@ -1,3 +1,4 @@
+
 """Orbit API: jobs, registration, authentication, applications and password reset."""
 
 from pathlib import Path
@@ -23,12 +24,17 @@ from pydantic import BaseModel, Field
 
 from jobfeed.feed import load, search
 
-# Load private settings from the .env file in this project folder.
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 DATA_FILE = BASE_DIR / "data" / "jobs.json"
 DB_FILE = BASE_DIR / "launchpad.db"
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_POSTGRES = bool(DATABASE_URL)
+
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 SECRET_KEY = os.getenv(
     "LAUNCHPAD_SECRET_KEY",
@@ -46,7 +52,7 @@ ORBIT_FRONTEND_URL = os.getenv(
 app = FastAPI(
     title="Orbit Jobs API",
     description="Job feed with user authentication, application tracking and password reset.",
-    version="3.0.0",
+    version="3.1.0",
 )
 
 app.add_middleware(
@@ -62,50 +68,102 @@ logger = logging.getLogger("orbit")
 
 
 # --------------------------------------------------
-# Database
+# Database connection
 # --------------------------------------------------
 
 def get_db():
+    if USE_POSTGRES:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
     connection = sqlite3.connect(DB_FILE)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
+def db_execute(connection, query, params=()):
+    if USE_POSTGRES:
+        query = query.replace("?", "%s")
+    return connection.execute(query, params)
+
+
 def init_database():
     connection = get_db()
+
     try:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS applications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                job_id TEXT NOT NULL,
-                job_data TEXT NOT NULL,
-                applied_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(user_id, job_id),
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-            )
-        """)
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS password_reset_tokens (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                token_hash TEXT NOT NULL UNIQUE,
-                expires_at TEXT NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-            )
-        """)
+        if USE_POSTGRES:
+            statements = [
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS applications (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    job_id TEXT NOT NULL,
+                    job_data TEXT NOT NULL,
+                    applied_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(user_id, job_id)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    expires_at TEXT NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            ]
+        else:
+            statements = [
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS applications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    job_id TEXT NOT NULL,
+                    job_data TEXT NOT NULL,
+                    applied_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(user_id, job_id),
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    expires_at TEXT NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                )
+                """
+            ]
+
+        for statement in statements:
+            connection.execute(statement)
+
         connection.commit()
     finally:
         connection.close()
@@ -155,6 +213,7 @@ def get_current_user(
 ):
     if credentials is None:
         raise HTTPException(status_code=401, detail="Please log in to continue.")
+
     try:
         payload = jwt.decode(
             credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM]
@@ -168,14 +227,17 @@ def get_current_user(
 
     connection = get_db()
     try:
-        user = connection.execute(
-            "SELECT id, name, email FROM users WHERE id = ?", (user_id,)
+        user = db_execute(
+            connection,
+            "SELECT id, name, email FROM users WHERE id = ?",
+            (user_id,)
         ).fetchone()
     finally:
         connection.close()
 
     if user is None:
         raise HTTPException(status_code=401, detail="Account not found.")
+
     return dict(user)
 
 
@@ -214,7 +276,7 @@ class ResetPasswordRequest(BaseModel):
 def send_password_reset_email(destination_email: str, reset_link: str):
     if not ORBIT_EMAIL or not ORBIT_EMAIL_PASSWORD:
         raise RuntimeError(
-            "ORBIT_EMAIL and ORBIT_EMAIL_PASSWORD are missing from .env"
+            "ORBIT_EMAIL and ORBIT_EMAIL_PASSWORD are missing from environment settings."
         )
 
     message = EmailMessage()
@@ -263,26 +325,51 @@ def register(data: RegisterRequest):
 
     if not name:
         raise HTTPException(status_code=400, detail="Please enter your name.")
+
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
 
     password_hash = hash_password(data.password)
     connection = get_db()
+
     try:
-        cursor = connection.execute(
-            "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
-            (name, email, password_hash)
-        )
+        if USE_POSTGRES:
+            cursor = db_execute(
+                connection,
+                """
+                INSERT INTO users (name, email, password_hash)
+                VALUES (?, ?, ?) RETURNING id
+                """,
+                (name, email, password_hash)
+            )
+            user_id = cursor.fetchone()["id"]
+        else:
+            cursor = db_execute(
+                connection,
+                "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+                (name, email, password_hash)
+            )
+            user_id = cursor.lastrowid
+
         connection.commit()
-        user_id = cursor.lastrowid
-    except sqlite3.IntegrityError:
-        raise HTTPException(
-            status_code=409, detail="An account with this email already exists."
+
+    except Exception as exc:
+        connection.rollback()
+        is_duplicate = (
+            isinstance(exc, sqlite3.IntegrityError)
+            or getattr(exc, "sqlstate", None) == "23505"
         )
+        if is_duplicate:
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists."
+            )
+        raise
     finally:
         connection.close()
 
     token = create_access_token(user_id)
+
     return {
         "message": "Registration successful.",
         "access_token": token,
@@ -295,8 +382,10 @@ def register(data: RegisterRequest):
 def login(data: LoginRequest):
     email = data.email.strip().lower()
     connection = get_db()
+
     try:
-        user = connection.execute(
+        user = db_execute(
+            connection,
             "SELECT id, name, email, password_hash FROM users WHERE email = ?",
             (email,)
         ).fetchone()
@@ -307,6 +396,7 @@ def login(data: LoginRequest):
         raise HTTPException(status_code=401, detail="Incorrect email or password.")
 
     token = create_access_token(user["id"])
+
     return {
         "message": "Login successful.",
         "access_token": token,
@@ -327,16 +417,19 @@ def current_user(user=Depends(get_current_user)):
 @app.post("/auth/forgot-password", tags=["authentication"])
 def forgot_password(data: ForgotPasswordRequest):
     email = data.email.strip().lower()
+
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
 
     connection = get_db()
+
     try:
-        user = connection.execute(
-            "SELECT id, email FROM users WHERE email = ?", (email,)
+        user = db_execute(
+            connection,
+            "SELECT id, email FROM users WHERE email = ?",
+            (email,)
         ).fetchone()
 
-        # Always return the same public response, whether the email exists or not.
         if user is not None:
             raw_token = secrets.token_urlsafe(32)
             token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
@@ -344,11 +437,14 @@ def forgot_password(data: ForgotPasswordRequest):
                 datetime.now(timezone.utc) + timedelta(minutes=30)
             ).isoformat()
 
-            connection.execute(
+            db_execute(
+                connection,
                 "UPDATE password_reset_tokens SET used = 1 WHERE user_id = ? AND used = 0",
                 (user["id"],)
             )
-            connection.execute(
+
+            db_execute(
+                connection,
                 """
                 INSERT INTO password_reset_tokens
                 (user_id, token_hash, expires_at)
@@ -356,6 +452,7 @@ def forgot_password(data: ForgotPasswordRequest):
                 """,
                 (user["id"], token_hash, expires_at)
             )
+
             connection.commit()
         else:
             raw_token = None
@@ -366,13 +463,14 @@ def forgot_password(data: ForgotPasswordRequest):
         reset_link = (
             f"{ORBIT_FRONTEND_URL}/reset-password?token={quote(raw_token)}"
         )
+
         try:
             send_password_reset_email(email, reset_link)
         except Exception:
             logger.exception("Could not send Orbit password-reset email.")
             raise HTTPException(
                 status_code=503,
-                detail="Orbit could not send the reset email. Check the backend terminal and Gmail settings."
+                detail="Orbit could not send the reset email. Check backend email settings."
             )
 
     return {
@@ -386,8 +484,10 @@ def reset_password(data: ResetPasswordRequest):
     now = datetime.now(timezone.utc)
 
     connection = get_db()
+
     try:
-        record = connection.execute(
+        record = db_execute(
+            connection,
             """
             SELECT id, user_id, expires_at, used
             FROM password_reset_tokens
@@ -410,7 +510,8 @@ def reset_password(data: ResetPasswordRequest):
             raise HTTPException(status_code=400, detail="Invalid reset link.")
 
         if expiry <= now:
-            connection.execute(
+            db_execute(
+                connection,
                 "UPDATE password_reset_tokens SET used = 1 WHERE id = ?",
                 (record["id"],)
             )
@@ -420,14 +521,18 @@ def reset_password(data: ResetPasswordRequest):
                 detail="This password-reset link has expired. Request a new one."
             )
 
-        connection.execute(
+        db_execute(
+            connection,
             "UPDATE users SET password_hash = ? WHERE id = ?",
             (hash_password(data.new_password), record["user_id"])
         )
-        connection.execute(
+
+        db_execute(
+            connection,
             "UPDATE password_reset_tokens SET used = 1 WHERE user_id = ?",
             (record["user_id"],)
         )
+
         connection.commit()
     finally:
         connection.close()
@@ -443,20 +548,37 @@ def reset_password(data: ResetPasswordRequest):
 def apply_for_job(data: ApplicationRequest, user=Depends(get_current_user)):
     jobs = load(DATA_FILE)
     job = next((item for item in jobs if str(item.get("id")) == data.job_id), None)
+
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
 
     connection = get_db()
+
     try:
-        connection.execute(
-            """
-            INSERT OR IGNORE INTO applications (user_id, job_id, job_data)
-            VALUES (?, ?, ?)
-            """,
-            (user["id"], data.job_id, json.dumps(job))
-        )
+        if USE_POSTGRES:
+            db_execute(
+                connection,
+                """
+                INSERT INTO applications (user_id, job_id, job_data)
+                VALUES (?, ?, ?)
+                ON CONFLICT (user_id, job_id) DO NOTHING
+                """,
+                (user["id"], data.job_id, json.dumps(job))
+            )
+        else:
+            db_execute(
+                connection,
+                """
+                INSERT OR IGNORE INTO applications (user_id, job_id, job_data)
+                VALUES (?, ?, ?)
+                """,
+                (user["id"], data.job_id, json.dumps(job))
+            )
+
         connection.commit()
-        application = connection.execute(
+
+        application = db_execute(
+            connection,
             """
             SELECT id, applied_at FROM applications
             WHERE user_id = ? AND job_id = ?
@@ -476,8 +598,10 @@ def apply_for_job(data: ApplicationRequest, user=Depends(get_current_user)):
 @app.get("/applications", tags=["applications"])
 def get_my_applications(user=Depends(get_current_user)):
     connection = get_db()
+
     try:
-        rows = connection.execute(
+        rows = db_execute(
+            connection,
             """
             SELECT id, job_id, job_data, applied_at FROM applications
             WHERE user_id = ? ORDER BY applied_at DESC
@@ -497,14 +621,17 @@ def get_my_applications(user=Depends(get_current_user)):
         }
         for row in rows
     ]
+
     return {"count": len(applications), "applications": applications}
 
 
 @app.delete("/applications/{job_id}", tags=["applications"])
 def withdraw_application(job_id: str, user=Depends(get_current_user)):
     connection = get_db()
+
     try:
-        cursor = connection.execute(
+        cursor = db_execute(
+            connection,
             "DELETE FROM applications WHERE user_id = ? AND job_id = ?",
             (user["id"], job_id)
         )
@@ -514,4 +641,5 @@ def withdraw_application(job_id: str, user=Depends(get_current_user)):
 
     if cursor.rowcount == 0:
         raise HTTPException(status_code=404, detail="Application not found.")
+
     return {"message": "Application withdrawn successfully."}
