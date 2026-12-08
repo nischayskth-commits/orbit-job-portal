@@ -1,0 +1,8 @@
+- Fixed city aliases to be case-insensitive and normalize whitespace.
+- Fixed experience parsing to use the lowest number in a range (for example, 0-2).
+- Made fresher checks safe for missing experience values.
+- Deduplicated case-insensitive company/title/city matches and canonicalized URLs to ignore tracking parameters.
+- Added `search()` with city, title-keyword, and fresher filters; results sort newest first.
+- Added FastAPI endpoints: `/health` and `/jobs` with query parameters and JSON responses.
+- Added FastAPI, Uvicorn, pytest, and HTTPX dependencies in `requirements.txt`.
+- Kept the supplied tests and job dataset unchanged; no features were discarded.
