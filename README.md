@@ -5,9 +5,9 @@ Orbit is a full-stack job portal built for students and recent graduates. It hel
 ## Live Project
 
 - **Live Website:** https://orbit-job-portal.vercel.app/
-- **Backend API:** https://orbit-api-phi.vercel.app/
-- **API Documentation:** https://orbit-api-phi.vercel.app/docs
-- **GitHub Repository:** https://github.com/nischayskth-commits/orbit-job-portal
+- **Backend Health Check:** https://orbit-api-phi.vercel.app/health
+- **Job Listings API:** https://orbit-api-phi.vercel.app/jobs
+- **Interactive API Documentation:** https://orbit-api-phi.vercel.app/docs
 
 ## Features
 
